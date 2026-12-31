@@ -1,5 +1,5 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..0903906 100644
+index a2e0206..74c4c2f 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
 @@ -48,6 +48,8 @@ DATA_FOLDER = join(dirname(abspath(__file__)), "data")
@@ -7,7 +7,7 @@ index a2e0206..0903906 100644
  SANJUUNI_PATH = getenv("SANJUUNI_PATH", "sanjuuni")
  DISABLE_OPENCL = bool(getenv("DISABLE_OPENCL"))
 +# The client cannot drop frames: if it gets fewer than the video has, audio runs ahead
-+VIDEO_FPS = int(getenv("VIDEO_FPS", "15"))
++VIDEO_FPS = int(getenv("VIDEO_FPS", "20"))
  
  
  def download_video(
@@ -55,7 +55,7 @@ index a2e0206..0903906 100644
              "-o",
              join(DATA_FOLDER, get_video_name(media_id, width, height)),
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
-index 047d430..c9b1c10 100644
+index 047d430..b1dc0d8 100644
 --- a/src/youcube/youcube.py
 +++ b/src/youcube/youcube.py
 @@ -64,7 +64,10 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
@@ -85,3 +85,22 @@ index 047d430..c9b1c10 100644
  
      return lines
  
+@@ -433,6 +441,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
+ # pylint: enable=redefined-outer-name
+ 
+ 
++CLIENT_FILES = ("update.lua", "youcubeapi.lua", "LICENSE.txt")
++
++
++@app.route("/client/<name:str>")
++async def client_file(_request: Request, name: str):
++    """Serves the patched client"""
++    if name not in CLIENT_FILES:
++        return text("Not found", status=404)
++    async with await open_async(file=join("client", name), mode="rb") as file:
++        return raw(await file.read(), content_type="text/plain; charset=utf-8")
++
++
+ @app.websocket("/")
+ # pylint: disable-next=invalid-name
+ async def wshandler(request: Request, ws: Websocket):
