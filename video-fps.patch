@@ -1,0 +1,56 @@
+diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
+index a2e0206..1b3c885 100644
+--- a/src/youcube/yc_download.py
++++ b/src/youcube/yc_download.py
+@@ -48,6 +48,8 @@ DATA_FOLDER = join(dirname(abspath(__file__)), "data")
+ FFMPEG_PATH = getenv("FFMPEG_PATH", "ffmpeg")
+ SANJUUNI_PATH = getenv("SANJUUNI_PATH", "sanjuuni")
+ DISABLE_OPENCL = bool(getenv("DISABLE_OPENCL"))
++# The client cannot drop frames: if it gets fewer than the video has, audio runs ahead
++VIDEO_FPS = int(getenv("VIDEO_FPS", "10"))
+ 
+ 
+ def download_video(
+@@ -74,13 +76,41 @@ def download_video(
+             resp.send(dumps({"action": "status", "message": line})), loop
+         )
+ 
++    source = join(temp_dir, listdir(temp_dir)[0])
++    resampled = join(temp_dir, "resampled.mkv")
++
++    returncode = run_with_live_output(
++        [
++            FFMPEG_PATH,
++            "-i",
++            source,
++            "-an",
++            "-vf",
++            f"fps={VIDEO_FPS}",
++            "-c:v",
++            "mpeg4",
++            "-q:v",
++            "2",
++            resampled,
++        ],
++        lambda line: logger.debug("[FFmpeg] %s", line),
++    )
++
++    if returncode != 0:
++        logger.warning("FFmpeg exited with %s", returncode)
++        run_coroutine_threadsafe(
++            resp.send(dumps({"action": "error", "message": "Faild to convert video!"})),
++            loop,
++        )
++        return
++
+     returncode = run_with_live_output(
+         [
+             SANJUUNI_PATH,
+             "--width=" + str(width),
+             "--height=" + str(height),
+             "-i",
+-            join(temp_dir, listdir(temp_dir)[0]),
++            resampled,
+             "--raw",
+             "-o",
+             join(DATA_FOLDER, get_video_name(media_id, width, height)),
