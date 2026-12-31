@@ -125,6 +125,11 @@ function API:receive(filter)
         error("Received empty message or max message size exceeded")
     end
 
+    -- Audio and video wait at the same time: don't parse the other one's (large) message
+    if filter and not retval:find('"action"%s*:%s*"' .. filter .. '"') then
+        return self:receive(filter)
+    end
+
     local data, err = textutils.unserialiseJSON(retval)
 
     if data == nil then
