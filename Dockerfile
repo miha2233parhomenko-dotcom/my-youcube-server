@@ -1,7 +1,31 @@
-FROM ghcr.io/cc-youcube/youcube:latest
+# Готовый образ даёт только ffmpeg и sanjuuni: его Python 3.10 слишком стар для нового yt-dlp.
+FROM ghcr.io/cc-youcube/youcube:latest AS media
 
-ENV HOST=0.0.0.0
-ENV NO_FAST=True
-ENV DISABLE_OPENCL=True
+FROM python:3.12-alpine3.23
 
-CMD ["sh", "-c", "PORT=${PORT:-5000} python src/youcube.py"]
+# deno нужен yt-dlp для YouTube
+RUN apk add --no-cache deno libgcc libstdc++ libgomp expat pcre2
+
+COPY --from=media /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/sanjuuni /usr/local/bin/
+COPY --from=media /usr/local/lib /opt/media/lib
+COPY --from=media /usr/lib/libPoco*.so* /usr/lib/
+
+# Чтобы обновить yt-dlp, поменяйте версию здесь
+RUN pip install --no-cache-dir "yt-dlp[default]==2026.12.12" "sanic~=25.3.0" "spotipy~=2.25.1"
+
+WORKDIR /opt/server
+ADD https://github.com/CC-YouCube/server/archive/0bfbd3f4dc5398b39b306711f9c40692ede227f5.tar.gz /tmp/server.tar.gz
+RUN tar -xzf /tmp/server.tar.gz -C /tmp \
+    && cp /tmp/server-*/src/youcube/*.py . \
+    && rm -rf /tmp/server* \
+    && chown -R 1000:1000 /opt/server
+
+ENV HOST=0.0.0.0 \
+    NO_FAST=True \
+    DISABLE_OPENCL=True \
+    LD_LIBRARY_PATH=/opt/media/lib \
+    XDG_CACHE_HOME=/opt/server/.yt-dlp-cache
+
+USER 1000:1000
+
+ENTRYPOINT ["python", "youcube.py"]
