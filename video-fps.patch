@@ -1,17 +1,53 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..74c4c2f 100644
+index a2e0206..8d4f5a5 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
-@@ -48,6 +48,8 @@ DATA_FOLDER = join(dirname(abspath(__file__)), "data")
+@@ -9,7 +9,8 @@ Download Functionality of YC
+ from asyncio import run_coroutine_threadsafe
+ from os import getenv, listdir
+ from os.path import abspath, dirname, join
+-from tempfile import TemporaryDirectory
++from re import findall
++from tempfile import NamedTemporaryFile, TemporaryDirectory
+ 
+ # Local modules
+ from yc_colours import RESET, Foreground
+@@ -48,6 +49,34 @@ DATA_FOLDER = join(dirname(abspath(__file__)), "data")
  FFMPEG_PATH = getenv("FFMPEG_PATH", "ffmpeg")
  SANJUUNI_PATH = getenv("SANJUUNI_PATH", "sanjuuni")
  DISABLE_OPENCL = bool(getenv("DISABLE_OPENCL"))
 +# The client cannot drop frames: if it gets fewer than the video has, audio runs ahead
 +VIDEO_FPS = int(getenv("VIDEO_FPS", "20"))
++
++
++def create_cookie_file():
++    """
++    Writes YOUTUBE_COOKIES (content of a cookies.txt) to a file for yt-dlp.
++    Variable editors may turn tabs and newlines into spaces, so the lines are rebuilt.
++    """
++    cookies = findall(
++        r"((?:#HttpOnly_)?[\w.-]*(?:youtube|google)\.com)\s+(TRUE|FALSE)\s+(/\S*)"
++        r"\s+(TRUE|FALSE)\s+(\d+)\s+(\S+)[ \t]+(\S*)",
++        getenv("YOUTUBE_COOKIES", ""),
++    )
++    if not cookies:
++        if getenv("YOUTUBE_COOKIES"):
++            logger.warning("YOUTUBE_COOKIES has no cookies.txt lines, ignoring it")
++        return None
++
++    with NamedTemporaryFile("w", suffix=".txt", delete=False) as file:
++        file.write("# Netscape HTTP Cookie File\n")
++        file.writelines("\t".join(cookie) + "\n" for cookie in cookies)
++
++    logger.info("Using %s YouTube cookies", len(cookies))
++    return file.name
++
++
++COOKIE_FILE = create_cookie_file()
  
  
  def download_video(
-@@ -74,13 +76,41 @@ def download_video(
+@@ -74,13 +103,41 @@ def download_video(
              resp.send(dumps({"action": "status", "message": line})), loop
          )
  
@@ -54,6 +90,14 @@ index a2e0206..74c4c2f 100644
              "--raw",
              "-o",
              join(DATA_FOLDER, get_video_name(media_id, width, height)),
+@@ -187,6 +244,7 @@ def download(
+             "extract_flat": "in_playlist",
+             "progress_hooks": [my_hook],
+             "logger": YTDLPLogger(),
++            "cookiefile": COOKIE_FILE,
+         }
+ 
+         yt_dl = YoutubeDL(yt_dl_options)
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
 index 047d430..355c1c3 100644
 --- a/src/youcube/youcube.py
