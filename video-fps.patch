@@ -55,10 +55,27 @@ index a2e0206..74c4c2f 100644
              "-o",
              join(DATA_FOLDER, get_video_name(media_id, width, height)),
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
-index 047d430..b1dc0d8 100644
+index 047d430..355c1c3 100644
 --- a/src/youcube/youcube.py
 +++ b/src/youcube/youcube.py
-@@ -64,7 +64,10 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
+@@ -7,6 +7,7 @@ YouCube Server
+ 
+ # built-in modules
+ from asyncio import get_event_loop
++from functools import partial
+ from base64 import b64encode
+ from datetime import datetime
+ from multiprocessing import Manager
+@@ -37,6 +38,8 @@ from sanic.compat import open_async
+ from sanic.exceptions import SanicException
+ from sanic.handlers import ErrorHandler
+ from sanic.response import raw, text
++from sanic.server.protocols import websocket_protocol
++from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
+ from spotipy import MemoryCacheHandler, SpotifyClientCredentials
+ from spotipy.client import Spotify
+ 
+@@ -64,7 +67,10 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
  CHUNKS_AT_ONCE = CHUNK_SIZE * 256
  
  
@@ -70,7 +87,7 @@ index 047d430..b1dc0d8 100644
  
  # pylint settings
  # pylint: disable=pointless-string-statement
-@@ -137,8 +140,13 @@ async def get_vid(vid_file: str, tracker: int) -> List[str]:
+@@ -137,8 +143,13 @@ async def get_vid(vid_file: str, tracker: int) -> List[str]:
      async with await open_async(file=vid_file, mode="r", encoding="utf-8") as file:
          await file.seek(tracker)
          lines = []
@@ -85,11 +102,25 @@ index 047d430..b1dc0d8 100644
  
      return lines
  
-@@ -433,6 +441,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
+@@ -310,6 +321,13 @@ class CustomErrorHandler(ErrorHandler):
+         return super().default(request, exception)
+ 
+ 
++# Sanic offers no option for WebSocket compression. CC:Tweaked supports permessage-deflate,
++# which at least halves the video data sent to the game server.
++websocket_protocol.ServerProtocol = partial(
++    websocket_protocol.ServerProtocol,
++    extensions=[ServerPerMessageDeflateFactory()],
++)
++
+ app = Sanic("youcube")
+ app.error_handler = CustomErrorHandler()
+ # FIXME: The Client is not Responsing to Websocket pings
+@@ -433,6 +451,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
  # pylint: enable=redefined-outer-name
  
  
-+CLIENT_FILES = ("update.lua", "youcubeapi.lua", "LICENSE.txt")
++CLIENT_FILES = ("update.lua", "youcube.lua", "youcubeapi.lua", "LICENSE.txt")
 +
 +
 +@app.route("/client/<name:str>")
