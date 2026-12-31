@@ -1,5 +1,5 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..8d4f5a5 100644
+index a2e0206..548cf25 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
 @@ -9,7 +9,8 @@ Download Functionality of YC
@@ -47,7 +47,7 @@ index a2e0206..8d4f5a5 100644
  
  
  def download_video(
-@@ -74,13 +103,41 @@ def download_video(
+@@ -74,13 +103,47 @@ def download_video(
              resp.send(dumps({"action": "status", "message": line})), loop
          )
  
@@ -61,7 +61,13 @@ index a2e0206..8d4f5a5 100644
 +            source,
 +            "-an",
 +            "-vf",
-+            f"fps={VIDEO_FPS}",
++            # Keep the aspect ratio (vertical videos get black bars at the sides).
++            # A pixel of the 32vid picture is square on a ComputerCraft screen.
++            f"fps={VIDEO_FPS},"
++            # (mpeg4 needs even sizes, sanjuuni adds the odd last pixel)
++            f"scale={width // 2 * 2}:{height // 2 * 2}"
++            ":force_original_aspect_ratio=decrease:force_divisible_by=2,"
++            f"pad={width // 2 * 2}:{height // 2 * 2}:(ow-iw)/2:(oh-ih)/2,setsar=1",
 +            "-c:v",
 +            "mpeg4",
 +            "-q:v",
@@ -90,7 +96,7 @@ index a2e0206..8d4f5a5 100644
              "--raw",
              "-o",
              join(DATA_FOLDER, get_video_name(media_id, width, height)),
-@@ -187,6 +244,7 @@ def download(
+@@ -187,6 +250,7 @@ def download(
              "extract_flat": "in_playlist",
              "progress_hooks": [my_hook],
              "logger": YTDLPLogger(),
@@ -99,10 +105,10 @@ index a2e0206..8d4f5a5 100644
  
          yt_dl = YoutubeDL(yt_dl_options)
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
-index 047d430..355c1c3 100644
+index 047d430..6af8a22 100644
 --- a/src/youcube/youcube.py
 +++ b/src/youcube/youcube.py
-@@ -7,6 +7,7 @@ YouCube Server
+@@ -7,15 +7,21 @@ YouCube Server
  
  # built-in modules
  from asyncio import get_event_loop
@@ -110,7 +116,22 @@ index 047d430..355c1c3 100644
  from base64 import b64encode
  from datetime import datetime
  from multiprocessing import Manager
-@@ -37,6 +38,8 @@ from sanic.compat import open_async
+ from os import getenv, remove
+-from os.path import exists, join
++from os.path import exists, getmtime, join
+ from shutil import which
+ from time import sleep
+ from typing import Any, List, Tuple, Type, Union
+ 
++from asyncio import Lock, create_subprocess_exec
++from os import replace
++from os.path import getsize
++from subprocess import DEVNULL
++
+ # optional pip module
+ try:
+     from orjson import JSONDecodeError, dumps
+@@ -37,6 +43,8 @@ from sanic.compat import open_async
  from sanic.exceptions import SanicException
  from sanic.handlers import ErrorHandler
  from sanic.response import raw, text
@@ -119,7 +140,7 @@ index 047d430..355c1c3 100644
  from spotipy import MemoryCacheHandler, SpotifyClientCredentials
  from spotipy.client import Spotify
  
-@@ -64,7 +67,10 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
+@@ -64,7 +72,11 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
  CHUNKS_AT_ONCE = CHUNK_SIZE * 256
  
  
@@ -128,10 +149,11 @@ index 047d430..355c1c3 100644
 +FRAMES_AT_ONCE = 20
 +# CC:Tweaked rejects websocket messages over 128 KiB
 +MAX_VID_MESSAGE = 120_000
++STREAM_MESSAGE = 32_000
  
  # pylint settings
  # pylint: disable=pointless-string-statement
-@@ -137,8 +143,13 @@ async def get_vid(vid_file: str, tracker: int) -> List[str]:
+@@ -137,8 +149,13 @@ async def get_vid(vid_file: str, tracker: int) -> List[str]:
      async with await open_async(file=vid_file, mode="r", encoding="utf-8") as file:
          await file.seek(tracker)
          lines = []
@@ -146,7 +168,161 @@ index 047d430..355c1c3 100644
  
      return lines
  
-@@ -310,6 +321,13 @@ class CustomErrorHandler(ErrorHandler):
+@@ -150,6 +167,61 @@ async def getchunk(media_file: str, chunkindex: int) -> bytes:
+         return await file.read(CHUNKS_AT_ONCE)
+ 
+ 
++# (path) -> (modification time, byte offset of every frame line, fps)
++frame_indexes = {}
++
++
++def get_frame_index(path: str) -> Tuple[List[Tuple[int, int]], float]:
++    """Returns (offset, length) of every frame in a 32vid file and its fps"""
++    mtime = getmtime(path)
++    cached = frame_indexes.get(path)
++    if cached and cached[0] == mtime:
++        return cached[1], cached[2]
++
++    frames = []
++    with open(path, "rb") as file:
++        file.readline()  # "32Vid 1.1"
++        fps = float(file.readline())
++        offset = file.tell()
++        for line in file:
++            length = len(line.rstrip(b"\n"))
++            if length:
++                frames.append((offset, length))
++            offset += len(line)
++
++    frame_indexes[path] = (mtime, frames, fps)
++    return frames, fps
++
++
++speed_lock = Lock()
++
++
++async def get_audio_file(media_id: str, speed: int) -> str:
++    """Returns the audio file name for the speed, creating the 2x version on demand"""
++    name = get_audio_name(media_id)
++    if speed == 1:
++        return name
++
++    fast_name = get_audio_name(media_id + ".x2")
++    fast_path = join(DATA_FOLDER, fast_name)
++    async with speed_lock:
++        if not exists(fast_path):
++            partial_path = fast_path + ".part"
++            process = await create_subprocess_exec(
++                FFMPEG_PATH, "-y",
++                "-f", "dfpwm", "-ar", "48000", "-ac", "1",
++                "-i", join(DATA_FOLDER, name),
++                "-af", "atempo=2.0",
++                "-f", "dfpwm", "-ar", "48000", "-ac", "1",
++                partial_path,
++                stdout=DEVNULL, stderr=DEVNULL,
++            )
++            if await process.wait() != 0:
++                raise RuntimeError("Faild to create 2x audio")
++            replace(partial_path, fast_path)
++    return fast_name
++
++
+ # pylint: enable=redefined-outer-name
+ 
+ 
+@@ -281,6 +353,91 @@ class Actions:
+ 
+         return {"action": "error", "message": "You dare not use special Characters"}
+ 
++    # Player protocol: everything is addressed by position, so the client can
++    # seek, change the speed and ask for data ahead of time.
++
++    @staticmethod
++    async def play_info(message: dict, _unused, request: Request):
++        media_id, speed = message.get("id"), message.get("speed", 1)
++        if not isinstance(media_id, str) or not is_save(media_id) or speed not in (1, 2):
++            return {"action": "error", "message": "Invalid play_info request"}
++
++        out = {"action": "play_info", "frames": 0, "fps": 0, "audio_bytes": 0}
++
++        audio = join(DATA_FOLDER, get_audio_name(media_id))
++        if exists(audio):
++            name = await get_audio_file(media_id, speed)
++            request.app.shared_ctx.data[name] = datetime.now()
++            request.app.shared_ctx.data[get_audio_name(media_id)] = datetime.now()
++            out["audio_bytes"] = getsize(join(DATA_FOLDER, name))
++
++        width, height = message.get("width"), message.get("height")
++        if isinstance(width, int) and isinstance(height, int):
++            name = get_video_name(media_id, *cap_width_and_height(width, height))
++            if exists(join(DATA_FOLDER, name)):
++                request.app.shared_ctx.data[name] = datetime.now()
++                frames, fps = get_frame_index(join(DATA_FOLDER, name))
++                out["frames"], out["fps"] = len(frames), fps
++
++        return out
++
++    @staticmethod
++    async def stream_frames(message: dict, resp: Websocket, request: Request):
++        """Sends frames start, start + step, ... as "F <seq> <first>\\n<frames>" messages"""
++        media_id = message.get("id")
++        numbers = [message.get(key) for key in ("seq", "start", "step", "count", "width", "height")]
++        if (
++            not isinstance(media_id, str)
++            or not is_save(media_id)
++            or not all(isinstance(number, int) for number in numbers)
++        ):
++            return {"action": "error", "message": "Invalid stream_frames request"}
++        seq, start, step, count, width, height = numbers
++
++        name = get_video_name(media_id, *cap_width_and_height(width, height))
++        path = join(DATA_FOLDER, name)
++        request.app.shared_ctx.data[name] = datetime.now()
++        frames, _fps = get_frame_index(path)
++
++        step = max(step, 1)
++        wanted = range(max(start, 0), len(frames), step)[: min(max(count, 0), 100)]
++        lines, size, first = [], 0, None
++        with open(path, "rb") as file:
++            for number in wanted:
++                offset, length = frames[number]
++                # Small messages: frames can be shown while the rest is still on the way
++                if lines and size + length > STREAM_MESSAGE:
++                    await resp.send(f"F {seq} {first} {step}\n" + "\n".join(lines))
++                    lines, size = [], 0
++                if not lines:
++                    first = number
++                file.seek(offset)
++                lines.append(file.read(length).decode("ascii"))
++                size += length + 1
++        if lines:
++            await resp.send(f"F {seq} {first} {step}\n" + "\n".join(lines))
++        return None
++
++    @staticmethod
++    async def get_audio(message: dict, resp: Websocket, request: Request):
++        """Sends one chunk as a binary "A <seq> <index>\\n<dfpwm>" message"""
++        media_id, speed = message.get("id"), message.get("speed", 1)
++        seq, index = message.get("seq"), message.get("chunkindex")
++        if (
++            not isinstance(media_id, str)
++            or not is_save(media_id)
++            or speed not in (1, 2)
++            or not isinstance(seq, int)
++            or not isinstance(index, int)
++        ):
++            return {"action": "error", "message": "Invalid get_audio request"}
++
++        name = await get_audio_file(media_id, speed)
++        request.app.shared_ctx.data[name] = datetime.now()
++        chunk = await getchunk(join(DATA_FOLDER, name), max(index, 0))
++        await resp.send(f"A {seq} {index}\n".encode("ascii") + chunk)
++        return None
++
+     @staticmethod
+     async def handshake(*_unused):
+         return {
+@@ -310,6 +467,13 @@ class CustomErrorHandler(ErrorHandler):
          return super().default(request, exception)
  
  
@@ -160,7 +336,7 @@ index 047d430..355c1c3 100644
  app = Sanic("youcube")
  app.error_handler = CustomErrorHandler()
  # FIXME: The Client is not Responsing to Websocket pings
-@@ -433,6 +451,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
+@@ -433,6 +597,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
  # pylint: enable=redefined-outer-name
  
  
@@ -179,3 +355,13 @@ index 047d430..355c1c3 100644
  @app.websocket("/")
  # pylint: disable-next=invalid-name
  async def wshandler(request: Request, ws: Websocket):
+@@ -458,7 +634,8 @@ async def wshandler(request: Request, ws: Websocket):
+ 
+         if message.get("action") in actions:
+             response = await actions[message.get("action")](message, ws, request)
+-            await ws.send(dumps(response))
++            if response is not None:
++                await ws.send(dumps(response))
+ 
+ 
+ def main() -> None:

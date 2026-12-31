@@ -1,5 +1,6 @@
 -- Modified copy of CC-YouCube/client (GPL-3.0, see LICENSE.txt):
--- faster frame decoding, late frames are dropped, video follows the audio clock.
+-- faster frame decoding, late frames are dropped, video follows the audio clock,
+-- player with pause, seeking and 2x speed.
 
 --[[- Lua library for accessing [YouCub's API](https://commandcracker.github.io/YouCube/)
     @module youcubeapi
@@ -123,6 +124,11 @@ function API:receive(filter)
 
     if retval == nil then
         error("Received empty message or max message size exceeded")
+    end
+
+    -- Frames and audio left over from an interrupted playback
+    if retval:sub(1, 1) ~= "{" then
+        return self:receive(filter)
     end
 
     -- Audio and video wait at the same time: don't parse the other one's (large) message
@@ -645,6 +651,353 @@ local function play_vid(buffer, force_fps, string_unpack)
     reset_term()
 end
 
+--[[- Player with pause, seeking and 2x speed.
+
+    Everything is addressed by position, so data is requested ahead of time
+    (one request returns many frames) and the playback can jump anywhere.
+]]
+local AUDIO_BYTES_PER_SECOND = 6000 -- DFPWM, 48 kHz, 1 bit per sample
+local AUDIO_CHUNK = 4096
+local AUDIO_AHEAD = 8 -- chunks
+local VIDEO_AHEAD = 3 -- seconds
+local VIDEO_REQUEST = 12 -- frames
+local SEEK_STEP = 10 -- seconds
+
+local request_seq = 0
+
+local function format_time(seconds)
+    seconds = math.floor(seconds)
+    return ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60)
+end
+
+--- The video replaces the palette: pick its darkest and lightest colours for the controls
+local function control_colors()
+    local dark, light, darkest, lightest = "f", "0", math.huge, -1
+    for i = 0, 15 do
+        local r, g, b = term.getPaletteColour(2 ^ i)
+        local value = r * 0.3 + g * 0.6 + b * 0.1
+        if value < darkest then
+            dark, darkest = hex[i], value
+        end
+        if value > lightest then
+            light, lightest = hex[i], value
+        end
+    end
+    return light, dark
+end
+
+--- Draws the control bar on the last line and returns its clickable areas
+local function draw_controls(position, duration, paused, speed)
+    local width, height = term.getSize()
+    local light, dark = control_colors()
+    local line, areas = "", {}
+
+    local function button(label, command)
+        areas[#areas + 1] = { from = #line + 1, to = #line + #label, command = command }
+        line = line .. label .. " "
+    end
+
+    button("[<<]", "back")
+    button(paused and "[ > ]" or "[ || ]", "toggle")
+    button("[>>]", "forward")
+    button(speed == 2 and "[2x]" or "[1x]", "speed")
+    button("[X]", "stop")
+    line = line .. format_time(position) .. "/" .. format_time(duration) .. " "
+
+    local bar = width - #line
+    if bar >= 5 then
+        areas[#areas + 1] = { from = #line + 1, to = width, command = "seek" }
+        local filled = math.floor(bar * math.min(position / math.max(duration, 1), 1) + 0.5)
+        line = line .. ("="):rep(filled) .. ("-"):rep(bar - filled)
+    end
+
+    line = (line .. (" "):rep(width)):sub(1, width)
+    term.setCursorPos(1, height)
+    term.blit(line, light:rep(width), dark:rep(width))
+    return areas
+end
+
+--- Waits until the user asks for something
+local function wait_command(get_areas, keymap)
+    local _, height = term.getSize()
+    while true do
+        local event, p1, p2, p3 = os.pullEvent()
+        if event == "key" and keymap[p1] then
+            return keymap[p1]
+        end
+        if (event == "mouse_click" or event == "monitor_touch") and p3 == height then
+            for _, area in ipairs(get_areas()) do
+                if p2 >= area.from and p2 <= area.to then
+                    return area.command, (p2 - area.from) / (area.to - area.from + 1)
+                end
+            end
+        end
+    end
+end
+
+local function play_info(api, options, speed)
+    local request = { action = "play_info", id = options.id, speed = speed }
+    if options.width then
+        request.width = options.width * 2
+        request.height = options.height * 3
+    end
+    api:send(request)
+    local info = api:receive("play_info")
+    local audio_duration = info.audio_bytes / AUDIO_BYTES_PER_SECOND * speed
+    if options.no_audio then
+        info.audio_bytes = 0
+    end
+    info.fps = options.force_fps or info.fps
+    info.duration = info.frames > 1 and info.frames / info.fps or audio_duration
+    return info
+end
+
+--- Plays from state.position until the media ends or the user asks for something
+local function play_from(api, options, state, info)
+    local has_video = options.width ~= nil and info.frames > 0
+    local has_audio = info.audio_bytes > 0
+    local speed, paused = state.speed, state.paused
+    local fps = info.fps
+
+    request_seq = request_seq + 1
+    local seq = request_seq
+
+    local decode
+    local first_chunk, chunk_count = 0, 0
+    local origin = state.position
+    if has_audio then
+        chunk_count = math.ceil(info.audio_bytes / AUDIO_CHUNK)
+        first_chunk = math.floor(origin / speed * AUDIO_BYTES_PER_SECOND / AUDIO_CHUNK)
+        first_chunk = math.max(0, math.min(first_chunk, chunk_count - 1))
+        origin = first_chunk * AUDIO_CHUNK / AUDIO_BYTES_PER_SECOND * speed
+        decode = require("cc.audio.dfpwm").make_decoder()
+        for i = 1, #options.speakers do
+            local speaker = options.speakers[i].speaker
+            if speaker.stop then
+                speaker.stop()
+            end
+        end
+    end
+
+    -- Media time follows the audio once it has started
+    local started, queued_until
+    local function position()
+        if not started then
+            return origin
+        end
+        return origin + (os.epoch("utc") - started) / 1000 * speed
+    end
+
+    local frames, chunks = {}, {}
+    local next_frame = has_video and math.floor(origin * fps + 0.5) or 0
+    local next_chunk = first_chunk
+    local frames_pending, chunks_pending = 0, 0
+    local thinning = 1 -- only every n-th frame is requested on a slow connection
+    local thinned = 0 -- when thinning last changed
+    local last_message = os.epoch("utc")
+
+    local function receive()
+        while true do
+            local event, _, message = os.pullEvent()
+            if event == "websocket_closed" then
+                error("Lost connection to server", 0)
+            elseif event == "websocket_message" then
+                local kind, message_seq, index, step, body = message:match("^([FA]) (%d+) (%d+) ?(%d*)\n()")
+                if not kind then
+                    local data = message:sub(1, 1) == "{" and textutils.unserialiseJSON(message)
+                    if data and data.action == "error" then
+                        error(data.message, 0)
+                    end
+                elseif tonumber(message_seq) == seq then
+                    last_message = os.epoch("utc")
+                    index = tonumber(index)
+                    if kind == "F" then
+                        for line in message:sub(body):gmatch("[^\n]+") do
+                            frames[#frames + 1] = { index = index, data = line }
+                            index = index + tonumber(step)
+                            frames_pending = frames_pending - 1
+                        end
+                    else
+                        chunks[#chunks + 1] = { index = index, data = message:sub(body) }
+                        chunks_pending = chunks_pending - 1
+                    end
+                end
+            end
+        end
+    end
+
+    local function request()
+        while true do
+            -- Seconds of playback between now and the next frame to request
+            local ahead = has_video and (next_frame / fps - position()) / speed
+            if has_video and frames_pending < VIDEO_REQUEST and ahead < VIDEO_AHEAD then
+                if started and os.epoch("utc") - thinned > 1000 then
+                    if ahead < 0.7 then
+                        -- The connection is too slow for every frame: show fewer, but in time
+                        thinning, thinned = math.min(thinning + 1, 8), os.epoch("utc")
+                        next_frame = math.floor((position() + 1.2 * speed) * fps)
+                    elseif ahead > VIDEO_AHEAD / 2 and thinning > 1 then
+                        thinning, thinned = thinning - 1, os.epoch("utc")
+                    end
+                end
+                local step = speed * thinning
+                local count = math.min(VIDEO_REQUEST, math.ceil((info.frames - next_frame) / step))
+                if count > 0 then
+                    api:send({
+                        action = "stream_frames",
+                        id = options.id,
+                        width = options.width * 2,
+                        height = options.height * 3,
+                        seq = seq,
+                        start = next_frame,
+                        step = step,
+                        count = count,
+                    })
+                    next_frame = next_frame + count * step
+                    frames_pending = math.max(frames_pending, 0) + count
+                    last_message = os.epoch("utc")
+                end
+            end
+            while has_audio and next_chunk < chunk_count and chunks_pending + #chunks < AUDIO_AHEAD do
+                api:send({ action = "get_audio", id = options.id, seq = seq, speed = speed, chunkindex = next_chunk })
+                next_chunk = next_chunk + 1
+                chunks_pending = chunks_pending + 1
+                last_message = os.epoch("utc")
+            end
+            if (frames_pending > 0 or chunks_pending > 0) and os.epoch("utc") - last_message > 20000 then
+                error("The server stopped answering", 0)
+            end
+            sleep(0.05)
+        end
+    end
+
+    local function audio()
+        if not has_audio or paused then
+            while true do
+                os.pullEvent("youcube:never")
+            end
+        end
+        -- Start together with the picture
+        while has_video and #frames == 0 and next_frame < info.frames do
+            sleep(0.05)
+        end
+        while true do
+            while #chunks == 0 do
+                sleep(0.05)
+            end
+            local chunk = table.remove(chunks, 1)
+            local samples = decode(chunk.data)
+            local play = {}
+            for i = 1, #options.speakers do
+                local device = options.speakers[i]
+                play[i] = function()
+                    while not device.speaker.playAudio(samples, device.volume) do
+                        os.pullEvent("speaker_audio_empty")
+                    end
+                end
+            end
+            parallel.waitForAll(table.unpack(play))
+
+            local now = os.epoch("utc")
+            if not started then
+                started, queued_until = now, now
+            elseif now > queued_until then -- the sound ran dry: the clock waits for it
+                started = started + now - queued_until
+                queued_until = now
+            end
+            queued_until = queued_until + #samples / 48
+
+            if chunk.index >= chunk_count - 1 then
+                while true do
+                    os.pullEvent("youcube:never")
+                end
+            end
+        end
+    end
+
+    local areas = {}
+    local function screen()
+        local shown = false
+        while true do
+            if not has_audio and not started and not paused and (#frames > 0 or not has_video) then
+                started = os.epoch("utc")
+            end
+            local time = position()
+            local delay = 0.05
+            if has_video then
+                -- Draw the newest frame that is due, drop the ones before it
+                local target = math.floor(time * fps + 0.5)
+                local frame
+                while frames[1] and (frames[1].index <= target or not shown) do
+                    frame = table.remove(frames, 1)
+                    shown = true
+                    if frame.index >= target then
+                        break
+                    end
+                end
+                if frame then
+                    draw_frame(frame.data, options.string_unpack)
+                end
+                if started and frames[1] then
+                    -- Wake up when the next frame is due (drawing takes time too)
+                    delay = math.max(0, math.min(delay, (frames[1].index / fps - position()) / speed))
+                end
+            end
+            areas = draw_controls(math.min(time, info.duration), info.duration, paused, speed)
+            if not paused and time >= info.duration then
+                return
+            end
+            sleep(delay)
+        end
+    end
+
+    local command, fraction
+    parallel.waitForAny(receive, request, audio, screen, function()
+        command, fraction = wait_command(function()
+            return areas
+        end, options.keys)
+    end)
+
+    state.position = math.min(position(), info.duration)
+    return command or "done", fraction
+end
+
+--- Plays the media with controls
+-- @treturn string "done", "skip", "restart" or "stop"
+local function play_media(api, options)
+    local state = { position = 0, speed = 1, paused = false }
+    local info = play_info(api, options, 1)
+
+    local command, fraction
+    repeat
+        command, fraction = play_from(api, options, state, info)
+        if command == "toggle" then
+            state.paused = not state.paused
+        elseif command == "back" then
+            state.position = state.position - SEEK_STEP * state.speed
+        elseif command == "forward" then
+            state.position = state.position + SEEK_STEP * state.speed
+        elseif command == "seek" then
+            state.position = fraction * info.duration
+        elseif command == "speed" then
+            state.speed = 3 - state.speed
+            term.setCursorPos(1, ({ term.getSize() })[2])
+            term.clearLine()
+            term.write("Changing speed ...")
+            info = play_info(api, options, state.speed)
+        end
+        state.position = math.max(0, math.min(state.position, info.duration - 1))
+    until command == "done" or command == "skip" or command == "restart" or command == "stop"
+
+    for i = 1, #(options.speakers or {}) do
+        local speaker = options.speakers[i].speaker
+        if command ~= "done" and speaker.stop then
+            speaker.stop()
+        end
+    end
+    return command
+end
+
 return {
     --- "Metadata" - [YouCube API](https://commandcracker.github.io/YouCube/) Version
     _API_VERSION = "0.0.0-poc.1.0.0",
@@ -666,5 +1019,6 @@ return {
     VideoFiller = VideoFiller,
     Buffer = Buffer,
     play_vid = play_vid,
+    play_media = play_media,
     reset_term = reset_term,
 }

@@ -1,5 +1,5 @@
 -- Modified copy of CC-YouCube/client (GPL-3.0, see LICENSE.txt):
--- audio and video are downloaded in parallel.
+-- audio and video are downloaded in parallel, player with pause, seeking and 2x speed.
 
 --[[
 _   _ ____ _  _ ____ _  _ ___  ____
@@ -360,6 +360,7 @@ local back_buffer = {}
 local max_back = settings.get("youcube.max_back") or 32
 local queue = {}
 local restart = false
+local stopped = false
 -- #endregion
 
 -- keys
@@ -371,8 +372,12 @@ local function play(url)
     restart = false
     print("Requesting media ...")
 
+    -- The last line belongs to the controls
+    local width, height = term.getSize()
+    height = height - 1
+
     if not args.no_video then
-        youcubeapi:request_media(url, term.getSize())
+        youcubeapi:request_media(url, width, height)
     else
         youcubeapi:request_media(url)
     end
@@ -414,6 +419,52 @@ local function play(url)
     if not args.no_video then
         -- wait, that the user can see the video info
         sleep(2)
+    end
+
+    -- Tape drives record the whole audio first: they have no controls
+    local tape = false
+    for i = 1, #audiodevices do
+        tape = tape or audiodevices[i].tape ~= nil
+    end
+
+    if not tape then
+        for i = 1, #audiodevices do
+            audiodevices[i]:setVolume(args.volume)
+        end
+        os.queueEvent("youcube:playing")
+        local command = libs.youcubeapi.play_media(youcubeapi, {
+            id = data.id,
+            width = not args.no_video and width or nil,
+            height = not args.no_video and height or nil,
+            no_audio = args.no_audio,
+            speakers = audiodevices,
+            force_fps = args.force_fps,
+            string_unpack = string.unpack or libs.string_pack.unpack,
+            keys = {
+                [keys.space] = "toggle",
+                [keys.left] = "back",
+                [keys.right] = "forward",
+                [keys.f] = "speed",
+                [keys.x] = "stop",
+                [skip_key] = "skip",
+                [restart_key] = "restart",
+            },
+        })
+        libs.youcubeapi.reset_term()
+
+        if command == "skip" then
+            back_buffer[#back_buffer + 1] = url
+            if #back_buffer > max_back then
+                table.remove(back_buffer, 1)
+            end
+        elseif command == "restart" then
+            queue[#queue + 1] = url
+            restart = true
+        elseif command == "stop" then
+            stopped, restart, queue = true, false, {}
+        end
+        os.queueEvent("youcube:playback_ended")
+        return data.playlist_videos
     end
 
     local video_buffer = libs.youcubeapi.Buffer.new(
@@ -549,7 +600,7 @@ local function play_playlist(playlist)
     if args.shuffle then
         queue = shuffle_playlist(queue)
     end
-    while #queue ~= 0 do
+    while #queue ~= 0 and not stopped do
         local pl = table.remove(queue)
 
         local function handle_back_hotkey()
@@ -589,13 +640,13 @@ local function main()
     local playlist_videos = play(args.URL)
 
     if args.loop == true then
-        while true do
+        while not stopped do
             play(args.URL)
         end
     end
     if playlist_videos then
         if args.loop_playlist == true then
-            while true do
+            while not stopped do
                 if playlist_videos then
                     play_playlist(playlist_videos)
                 end
