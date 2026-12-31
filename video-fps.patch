@@ -1,5 +1,5 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..1b3c885 100644
+index a2e0206..0903906 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
 @@ -48,6 +48,8 @@ DATA_FOLDER = join(dirname(abspath(__file__)), "data")
@@ -7,7 +7,7 @@ index a2e0206..1b3c885 100644
  SANJUUNI_PATH = getenv("SANJUUNI_PATH", "sanjuuni")
  DISABLE_OPENCL = bool(getenv("DISABLE_OPENCL"))
 +# The client cannot drop frames: if it gets fewer than the video has, audio runs ahead
-+VIDEO_FPS = int(getenv("VIDEO_FPS", "10"))
++VIDEO_FPS = int(getenv("VIDEO_FPS", "15"))
  
  
  def download_video(
@@ -54,3 +54,34 @@ index a2e0206..1b3c885 100644
              "--raw",
              "-o",
              join(DATA_FOLDER, get_video_name(media_id, width, height)),
+diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
+index 047d430..c9b1c10 100644
+--- a/src/youcube/youcube.py
++++ b/src/youcube/youcube.py
+@@ -64,7 +64,10 @@ and that would also slow everything down! [CHUNK_SIZE * 1]
+ CHUNKS_AT_ONCE = CHUNK_SIZE * 256
+ 
+ 
+-FRAMES_AT_ONCE = 10
++# More frames per request means fewer round trips
++FRAMES_AT_ONCE = 20
++# CC:Tweaked rejects websocket messages over 128 KiB
++MAX_VID_MESSAGE = 120_000
+ 
+ # pylint settings
+ # pylint: disable=pointless-string-statement
+@@ -137,8 +140,13 @@ async def get_vid(vid_file: str, tracker: int) -> List[str]:
+     async with await open_async(file=vid_file, mode="r", encoding="utf-8") as file:
+         await file.seek(tracker)
+         lines = []
++        size = 0
+         for _unused in range(FRAMES_AT_ONCE):
+-            lines.append((await file.readline())[:-1])  # remove \n
++            line = (await file.readline())[:-1]  # remove \n
++            size += len(line) + 3  # quotes and comma in JSON
++            if lines and size > MAX_VID_MESSAGE:
++                break
++            lines.append(line)
+ 
+     return lines
+ 
